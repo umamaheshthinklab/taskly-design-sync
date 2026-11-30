@@ -1,0 +1,100 @@
+name: Design sync (Figma → code)
+
+on:
+  # Started by the Cloudflare Worker when someone saves a version in Figma
+  repository_dispatch:
+    types: [figma-version-saved]
+  # Manual "Run workflow" button (use this if Figma webhooks aren't available)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: design-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Read text from Figma
+        env:
+          FIGMA_TOKEN: ${{ secrets.FIGMA_TOKEN }}
+          FIGMA_FILE_KEY: ${{ github.event.client_payload.file_key || vars.FIGMA_FILE_KEY }}
+        run: node scripts/fetch-figma-content.mjs
+
+      - name: Update the website with Claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          claude_args: '--allowedTools "Read,Edit,Write" --max-turns 15'
+          prompt: |
+            You keep the website in sync with the Figma design. Content only.
+
+            Input: .design-sync/figma-content.json maps sync keys to the text
+            currently in Figma, e.g. {"hero.title": "Plan your day..."}.
+
+            In index.html, every synced element has data-figma="<key>".
+            For each key in the JSON:
+            1. Find the element with that data-figma value.
+            2. If its text differs from the Figma text, replace ONLY the text
+               between its opening and closing tags. Escape &, < and > as
+               HTML entities. Keep everything on one line.
+            3. If it is the same, leave it alone.
+
+            Rules:
+            - Never change tags, attributes, classes, CSS, SVGs or layout.
+            - Never edit any file except index.html and .design-sync/summary.md.
+            - Never add or remove elements. If a key exists in Figma but not
+              in index.html (or the other way round), do not invent markup;
+              just report it.
+
+            Finally, write .design-sync/summary.md in this format:
+            ## Content changes from Figma
+            Version: "${{ github.event.client_payload.version_label || 'manual run' }}" saved by ${{ github.event.client_payload.saved_by || github.actor }}
+
+            | Key | Before | After |
+            |---|---|---|
+            (one row per changed key; write "No changes" if nothing changed)
+
+            ### Needs a developer
+            (keys missing on either side, or "Nothing")
+
+      - name: Safety check (text-only changes)
+        run: |
+          changed=$(git diff --name-only)
+          echo "Changed files: ${changed:-none}"
+          for f in $changed; do
+            if [ "$f" != "index.html" ]; then
+              echo "::error::Claude changed $f, but only index.html is allowed."
+              exit 1
+            fi
+          done
+          # Every changed line must be a synced line (contains data-figma=)
+          bad=$(git diff -U0 index.html | grep -E '^[-+][^-+]' | grep -v 'data-figma=' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Changes outside synced text elements:"
+            echo "$bad"
+            exit 1
+          fi
+
+      - name: Open pull request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: design-sync/update
+          delete-branch: true
+          add-paths: index.html
+          commit-message: 'content: sync text from Figma'
+          title: 'Design sync: content update from Figma'
+          body-path: .design-sync/summary.md
+          labels: design-sync

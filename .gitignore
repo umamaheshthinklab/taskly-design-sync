@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Design-sync working files (created in CI, never committed)
+.design-sync/
+
+# Secrets — never commit these
+.env
+.env.*
+.dev.vars
+
+# Cloudflare Wrangler cache
+.wrangler/
+
+# Build output
+_site/
